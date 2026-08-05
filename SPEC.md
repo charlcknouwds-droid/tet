@@ -224,7 +224,9 @@ storywriter/
 - **Length**: 90k words · **Structure**: three-act, ~30 chapters.
 - **POV/tense**: third-person limited, past tense.
 - **Genre**: taken from the premise; no default imposed.
-- **Human involvement**: checkpoint after outline and after each act.
+- **Human involvement**: **one checkpoint after the outline**; then autonomous
+  drafting to completion or the budget cap. (Optional per-act checkpoints are
+  available but off by default.)
 - **Embedder**: local `bge-small-en` (no extra API cost).
 
 **Open decisions for you**
@@ -232,4 +234,226 @@ storywriter/
 2. How hands-on? (approve-outline-only vs. approve every act vs. fully auto)
 3. Local embedder OK, or is a hosted embeddings provider preferred?
 4. Export format priority: Markdown / EPUB / DOCX?
+
+---
+
+## Appendix A — Agent I/O schemas
+
+Every agent is a typed function: JSON in, validated JSON out (pydantic). On a
+schema violation the Orchestrator sends a repair prompt and retries. Below are
+the load-bearing contracts; the rest follow the same shape.
+
+**A.1 Plot architect** (`plot.py`, R1) — turns the approved concept/world/cast
+into the outline that drives everything downstream.
+
+```jsonc
+// INPUT
+{
+  "meta": { "logline": "...", "genre": "...", "themes": ["..."],
+            "tone": "...", "length_target_words": 90000,
+            "pov": "third_limited", "tense": "past" },
+  "world": { "locations": [...], "rules": [...], "factions": [...] },
+  "characters": [ { "id": "c1", "name": "...", "goal": "...", "arc": "..." } ],
+  "structure": "three_act"
+}
+// OUTPUT
+{
+  "acts": [
+    { "id": "a1", "purpose": "setup", "tension_target": 0.3,
+      "chapters": [
+        { "id": "ch1", "title": "...", "pov": "c1",
+          "scenes": [
+            { "id": "s1", "goal": "establish X and the inciting lack",
+              "beats": ["...", "..."], "setting": "loc_harbor",
+              "characters_present": ["c1", "c2"],
+              "enters_state": "c1 does not know about the locket",
+              "exits_state": "c1 possesses the locket",
+              "plants_open_loop": "locket",
+              "est_words": 1800 }
+          ] } ] } ]
+}
+```
+
+**A.2 Prose writer** (`prose.py`, V3) — drafts exactly one scene from a
+deterministic brief. It never sees the whole novel.
+
+```jsonc
+// INPUT (the "scene brief", assembled by the Orchestrator)
+{
+  "scene": { /* one scene object from the outline */ },
+  "style_guide": { "pov": "third_limited", "tense": "past",
+                   "tone": "...", "banned_phrases": ["a testament to", "..."] },
+  "previously": "One-paragraph rolling recap of the prior scene.",
+  "retrieved_context": [
+    { "source": "s1", "text": "Prior mention of the locket: ..." }
+  ],
+  "character_voices": { "c1": "clipped, wry, avoids feelings" },
+  "constraints": { "target_words": 1800, "must_not_reveal": ["villain identity"] }
+}
+// OUTPUT
+{ "scene_id": "s7", "prose": "…full scene text…", "word_count": 1846 }
+```
+
+**A.3 Continuity checker** (`continuity.py`, R1) — gates a draft before it is
+accepted. Diffs the draft against the fact ledger + character knowledge-state.
+
+```jsonc
+// INPUT
+{ "draft": { "scene_id": "s7", "prose": "..." },
+  "canon": [ { "fact": "Mara's eyes are grey", "established_in": "s2",
+               "subjects": ["c1"] } ],
+  "knowledge_state": { "c2": { "knows_villain_identity": false } } }
+// OUTPUT
+{ "accept": false,
+  "flags": [
+    { "severity": "high", "type": "contradiction",
+      "detail": "Mara's eyes described as brown; canon (s2) says grey.",
+      "span": "…her brown eyes…", "suggested_fix": "grey" },
+    { "severity": "medium", "type": "knowledge_leak",
+      "detail": "c2 references the villain's name but has not learned it." }
+  ] }
+```
+
+**A.4 Summarizer / Memory** (`summarizer.py`, V3) — the only agent that mutates
+canon after a scene is accepted. Its output is applied as a Bible transaction.
+
+```jsonc
+// OUTPUT (applied atomically to the Bible)
+{ "recap": "One-paragraph summary for the next scene's brief.",
+  "new_facts": [ { "fact": "c1 now possesses the locket", "subjects": ["c1"] } ],
+  "knowledge_updates": { "c1": { "knows_about_locket": true } },
+  "open_loops": { "locket": { "status": "planted", "scene": "s7" } },
+  "vector_records": [ { "id": "s7", "text": "…embed-ready summary…" } ] }
+```
+
+---
+
+## Appendix B — Sequence diagrams
+
+**B.1 Develop phase → outline checkpoint** (runs once)
+
+```mermaid
+sequenceDiagram
+    actor U as Human
+    participant O as Orchestrator
+    participant C as Concept (R1)
+    participant W as Worldbuilder (R1)
+    participant Ch as Characters (R1)
+    participant P as Plot architect (R1)
+    participant B as Story Bible
+
+    U->>O: premise + knobs
+    O->>C: expand premise
+    C-->>B: write meta
+    O->>W: build world (reads meta)
+    W-->>B: write world
+    O->>Ch: design cast (reads meta, world)
+    Ch-->>B: write characters
+    O->>P: outline (reads meta, world, characters)
+    P-->>B: write outline
+    O-->>U: present outline
+    U->>O: approve / edit  ── only checkpoint ──
+    Note over O: proceed to autonomous drafting
+```
+
+**B.2 Per-scene drafting loop** (repeats for every scene, sequentially)
+
+```mermaid
+sequenceDiagram
+    participant O as Orchestrator
+    participant M as Memory (L3)
+    participant Pr as Prose (V3)
+    participant Co as Continuity (R1)
+    participant Ed as Editor (V3)
+    participant Su as Summarizer (V3)
+    participant B as Story Bible
+
+    O->>B: read scene + slices
+    O->>M: retrieve long-range context
+    M-->>O: relevant passages
+    O->>Pr: scene brief
+    Pr-->>O: draft
+    O->>Co: validate draft vs canon
+    alt flags found
+        Co-->>O: flags
+        O->>Pr: revise flagged spans
+        Pr-->>O: revised draft
+    else clean
+        Co-->>O: accept
+    end
+    O->>Ed: polish (style guide)
+    Ed-->>O: clean scene
+    O->>Su: extract facts + summary
+    Su-->>B: commit facts, knowledge, open_loops
+    Su-->>M: write vector record
+    O->>B: autosave / checkpoint
+    Note over O: budget guard checked each iteration
+```
+
+---
+
+## Appendix C — Prompt templates
+
+Convention: a stable **system prompt** carries role + rules + the Bible slice
+(cache-friendly prefix); a volatile **user prompt** carries the task. All
+structured agents request `response_format={"type":"json_object"}`.
+
+**C.1 Prose writer (V3)**
+
+```
+SYSTEM:
+You are a novelist writing ONE scene of a larger book. Obey the style guide
+exactly: {pov} POV, {tense} tense, tone "{tone}". Never use these phrases:
+{banned_phrases}. Do not summarize or skip ahead — dramatize the scene fully
+in the target length. You only know what is in this brief; do not invent
+canon facts about the world or characters beyond it.
+
+USER:
+SCENE GOAL: {scene.goal}
+BEATS TO HIT (in order): {scene.beats}
+SETTING: {setting}   CHARACTERS PRESENT: {characters_present}
+STATE AT START: {enters_state}
+STATE AT END (must be true by the last line): {exits_state}
+DO NOT REVEAL: {must_not_reveal}
+PREVIOUSLY: {previously}
+RELEVANT EARLIER DETAILS: {retrieved_context}
+CHARACTER VOICES: {character_voices}
+TARGET LENGTH: ~{target_words} words.
+Return JSON: { "scene_id", "prose", "word_count" }.
+```
+
+**C.2 Continuity checker (R1)**
+
+```
+SYSTEM:
+You are a continuity editor. Compare the draft ONLY against the provided
+canon and knowledge-state. Report contradictions of established facts,
+timeline errors, and knowledge leaks (a character acting on information they
+have not yet learned). Do not critique prose quality. Be strict; when unsure,
+flag as low severity. Reason step by step before answering.
+
+USER:
+CANON: {canon}
+KNOWLEDGE STATE: {knowledge_state}
+DRAFT: {draft.prose}
+Return JSON: { "accept": bool, "flags": [ {severity, type, detail, span,
+suggested_fix} ] }.  severity ∈ {low,medium,high}; type ∈
+{contradiction, timeline, knowledge_leak, character_voice}.
+```
+
+**C.3 Summarizer / Memory (V3)**
+
+```
+SYSTEM:
+You maintain the Story Bible. From the accepted scene, extract only NEW,
+durable canon: facts that later scenes must respect, changes to what
+characters know, and the status of any planted/paid-off setups. Do not
+restate pre-existing canon. Keep the recap to one paragraph.
+
+USER:
+ACCEPTED SCENE: {clean_prose}
+EXISTING OPEN LOOPS: {open_loops}
+Return JSON: { "recap", "new_facts":[{fact,subjects}],
+"knowledge_updates":{...}, "open_loops":{...}, "vector_records":[{id,text}] }.
+```
 ```
